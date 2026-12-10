@@ -54,6 +54,9 @@
       
       <button type="button" id="btn-probe">探测撕裂页</button>
       <pre id="probe-out" class="mono"></pre>
+      <h3>脏页策略 · 未提交锁</h3>
+      <p class="muted">未提交事务碰过的页只出未提交徽，不可升灯；撕裂页出撕裂徽；两半一致且已提交才出可安装徽。</p>
+      <div id="policy-detail" class="muted"></div>
     </section>
     <section class="card">
       <h2>阻断队列</h2>

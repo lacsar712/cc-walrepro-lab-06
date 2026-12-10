@@ -36,9 +36,17 @@
     if (bp) bp.onclick = async () => {
       try {
         const body = { hex: document.getElementById("probe-hex").value.trim() };
-        
+
         const out = await WR.post("/api/wal/replay", body);
         document.getElementById("probe-out").textContent = JSON.stringify(out, null, 2);
+        const detail = document.getElementById("replay-detail");
+        if (detail) {
+          WR.renderPageDetail(detail, out);
+          const note = out.uncommitted_count
+            ? '<p><span class="chip warn">未提交灯</span> 有 ' + out.uncommitted_count + " 笔事务崩溃时仍打开，相关页拒绝安装</p>"
+            : '<p><span class="chip ok">未提交灯</span> 没有开放事务，重放详情可按已装页推进</p>';
+          detail.innerHTML = note + detail.innerHTML;
+        }
       } catch (ex) { WR.flash(ex, true); }
     };
 

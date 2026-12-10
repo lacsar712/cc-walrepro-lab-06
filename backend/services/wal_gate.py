@@ -16,7 +16,7 @@ BUNDLE_CALLS = [
     ("verifies_svc", "verf_bundle"),
     ("promotes_svc", "prom_bundle")
 ]
-BAD_STATUS = ('撕裂', '截断', '校验坏', '缺口', '未过', '阻塞')
+BAD_STATUS = ('撕裂', '截断', '校验坏', '缺口', '未过', '阻塞', '未提交')
 
 
 def snapshot(ref: str = "") -> dict[str, Any]:
@@ -114,6 +114,12 @@ def promote_check(verify_no: str) -> dict[str, Any]:
     with connect() as conn:
         row = conn.execute("SELECT * FROM replay_verify WHERE verify_no=?", (key,)).fetchone()
         torns = conn.execute("SELECT torn_no, page_no, half_gap, status FROM torn_page WHERE status=?", ("撕裂",)).fetchall()
+        open_pages = conn.execute(
+            "SELECT torn_no, seg_no, page_no, status, note FROM torn_page WHERE status=?", ("未提交",)
+        ).fetchall()
+        uncommitted_replays = conn.execute(
+            "SELECT replay_no, ckpt_no, status FROM crash_replay WHERE status=?", ("未提交",)
+        ).fetchall()
         segments = conn.execute(
             "SELECT seg_no, status FROM wal_segment WHERE status IN ('截断','校验坏','缺口')"
         ).fetchall()
@@ -126,6 +132,10 @@ def promote_check(verify_no: str) -> dict[str, Any]:
         reasons.append("期望日志号与实测日志号不一致")
     if torns:
         reasons.append("仍有 " + str(len(torns)) + " 条撕裂页未改判完好")
+    if open_pages:
+        reasons.append("未提交锁：有 " + str(len(open_pages)) + " 张页停在未提交影子态，不能当正式映像")
+    if uncommitted_replays:
+        reasons.append("未提交锁：有 " + str(len(uncommitted_replays)) + " 条重放仍挂着开放事务")
     if segments:
         reasons.append("仍有 " + str(len(segments)) + " 段处于截断、校验坏或缺口")
     if reasons:
@@ -135,10 +145,13 @@ def promote_check(verify_no: str) -> dict[str, Any]:
             "reason": "；".join(reasons),
             "verify": dict(row),
             "open_torns": [dict(item) for item in torns],
+            "open_pages": [dict(item) for item in open_pages],
+            "lock": "未提交锁",
         }
     return {
         "status": "已升正",
         "promote_ok": True,
-        "reason": "校验通过且没有未处理的撕裂页，可以升正",
+        "reason": "校验通过且没有未处理的撕裂页，未提交锁已放行",
         "verify": dict(row),
+        "lock": "未提交锁",
     }

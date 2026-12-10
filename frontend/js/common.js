@@ -30,11 +30,34 @@ window.WR = {
   },
   chipForStatus(st) {
     const s = String(st || "");
-    const bad = ["撕裂", "截断", "校验坏", "缺口", "未过", "阻塞", "失败"];
-    const good = ["通过", "已升正", "完好", "已重放", "已钉", "已装载", "在册"];
+    const bad = ["撕裂", "截断", "校验坏", "缺口", "未过", "阻塞", "失败", "未提交", "已中止"];
+    const good = ["通过", "已升正", "完好", "已重放", "已钉", "已装载", "在册", "已安装", "可安装"];
     if (bad.some((x) => s.indexOf(x) >= 0)) return '<span class="chip warn">' + s + "</span>";
     if (good.some((x) => s.indexOf(x) >= 0)) return '<span class="chip ok">' + s + "</span>";
     return '<span class="chip">' + s + "</span>";
+  },
+  // 未提交灯：一张页只许一种现行页态。未提交徽与已装徽禁并写，
+  // 影子页只出未提交徽，装进映像的页才出已装徽。
+  pageBadge(state, extra) {
+    const s = String(state || "");
+    const known = ["未提交", "已中止", "已安装", "可安装", "撕裂"];
+    const label = known.indexOf(s) >= 0 ? s : (s || "未知");
+    if ((s === "未提交" || s === "已中止") && extra && extra.indexOf("已安装") >= 0) {
+      return '<span class="chip warn">未提交</span>';
+    }
+    return this.chipForStatus(label);
+  },
+  renderPageDetail(el, data) {
+    if (!el) return;
+    const rows = (data && data.detail) || [];
+    if (!rows.length) { el.innerHTML = '<p class="muted">没有页需要显示</p>'; return; }
+    el.innerHTML = "<table><thead><tr><th>页号</th><th>日志号</th><th>事务</th><th>页态</th><th>动作</th><th>拒因</th></tr></thead><tbody>" +
+      rows.map((row) => "<tr><td>" + (row.page_no == null ? "" : row.page_no) + "</td><td>" +
+        (row.lsn == null ? "" : row.lsn) + "</td><td>" + (row.txn_id == null ? "" : row.txn_id) + "</td><td>" +
+        this.pageBadge(row.state) + "</td><td>" + (row.installed ? "装进映像" : "拒绝安装") + "</td><td>" +
+        (row.refuse_reason || "") + "</td></tr>").join("") + "</tbody></table>" +
+      '<p class="muted">未提交锁：' + (data.lock || "未提交锁") + " · 未提交事务 " + (data.uncommitted_count || 0) +
+      " · 影子页 " + (data.shadow_count || 0) + " · 映像计数 " + (data.image_count || 0) + "</p>";
   },
   async boot(title) {
     this.wireChrome();

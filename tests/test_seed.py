@@ -24,3 +24,7 @@ def test_seed_fills_seven_tables(tmp_path, monkeypatch):
     blocked = promote_check("VER-01")
     assert blocked["promote_ok"] is False
     assert "撕裂" in blocked["reason"]
+    # 未提交锁：种子里的开放事务页与未提交重放让升正停住。
+    assert "未提交锁" in blocked["reason"]
+    assert blocked["open_pages"]
+    assert blocked["lock"] == "未提交锁"

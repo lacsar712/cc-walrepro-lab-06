@@ -51,9 +51,12 @@
       <div class="row">
         <label style="flex:1">十六进制<textarea id="probe-hex" rows="4" placeholder="WAL1 段十六进制"></textarea></label>
       </div>
-      
+
       <button type="button" id="btn-probe">按检查点重放</button>
       <pre id="probe-out" class="mono"></pre>
+      <h3>重放详情 · 未提交锁</h3>
+      <p class="muted">未提交事务的影子页只出未提交徽，拒绝安装；装进映像的页才出已装徽，两种徽不并写。</p>
+      <div id="replay-detail" class="muted"></div>
     </section>
     <section class="card">
       <h2>阻断队列</h2>

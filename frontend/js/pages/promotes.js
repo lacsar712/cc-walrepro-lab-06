@@ -37,6 +37,19 @@
       try {
         const out = await WR.post("/api/gate/promote-check", { verify_no: document.getElementById("verify-no").value.trim() });
         document.getElementById("probe-out").textContent = JSON.stringify(out, null, 2);
+        const progress = document.getElementById("promote-progress");
+        if (progress) {
+          const open = out.open_pages || [];
+          const locked = !out.promote_ok;
+          const lamp = locked
+            ? '<span class="chip warn">未提交灯</span> 未提交锁仍挂着，升正放行进度停在原处'
+            : '<span class="chip ok">未提交灯</span> 未提交锁已放行';
+          const state = locked ? "未重放" : "已重放";
+          progress.innerHTML = "<p>" + lamp + " · 进度 " + WR.chipForStatus(state) + " · 放行 " +
+            WR.chipForStatus(out.status) + "</p>" +
+            (open.length ? "<p class=\"muted\">未提交影子页：" + open.map((p) => p.page_no).join("、") + "</p>" : "") +
+            "<p class=\"muted\">" + (out.reason || "") + "</p>";
+        }
       } catch (ex) { WR.flash(ex, true); }
     };
 

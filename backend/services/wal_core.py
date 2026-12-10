@@ -9,10 +9,15 @@
 种类：1 开始，2 插入，3 更新，4 提交，5 中止，6 检查点，7 整页映像。
 检查点负载 9 字节：重做起点 u64 + 模糊标记 u8。
 整页映像长度必须等于页宽；前 8 字节与后半起点 8 字节各是一个日志号，不一致即撕裂页。
+
+未提交锁：崩溃重放详情、脏页策略、升正放行三处共用同一把锁。崩溃时仍打开的事务
+整笔拒绝安装，相关页以未提交影子态留在重放详情里；主从两侧争用同一开放事务时，
+安装主行互相覆盖前先过锁，映像计数只增一次。
 """
 from __future__ import annotations
 
 import struct
+import threading
 import zlib
 from typing import Any
 
@@ -45,6 +50,23 @@ REC_NAMES = {
 TXN_OPS = {REC_BEGIN, REC_INSERT, REC_UPDATE, REC_PAGE, REC_COMMIT, REC_ABORT}
 DATA_OPS = {REC_INSERT, REC_UPDATE, REC_PAGE}
 
+TXN_UNSEEN = "未见"
+TXN_OPEN = "打开"
+TXN_COMMITTED = "已提交"
+TXN_ABORTED = "已中止"
+
+PAGE_INSTALLED = "已安装"
+PAGE_INSTALLABLE = "可安装"
+PAGE_UNCOMMITTED = "未提交"
+PAGE_ABORTED = "已中止"
+PAGE_TORN = "撕裂"
+
+# 未提交锁：崩溃重放详情、脏页策略、升正放行三处共用同一把锁。
+# 主从两侧同时送去安装同一开放事务时，锁保证映像计数只增一次、且开放事务永不安装。
+_INSTALL_LOCK = threading.RLock()
+LOCK_NOTE = "未提交锁"
+REPORT_PAGE_LIMIT = 64
+
 
 def crc32(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
@@ -74,6 +96,7 @@ def layout_notes() -> list[str]:
         "整页映像按页宽切开，两半各写一个日志号。两半不同就是撕裂页，重放不会把该页装进复原映像。",
         "重放只安装已提交事务中、日志号不早于重做起点的插入、更新和完好整页。",
         "已中止的事务整笔跳过；崩溃时仍未提交的事务也不安装。",
+        "未提交锁：崩溃重放详情、脏页策略、升正放行三处共用同一把锁，未提交事务的页一律拒绝装进复原映像。",
         "同一段里日志号必须逐条加一。跳号记成缺口，复原校验不会放行升正。",
     ]
 
@@ -361,22 +384,89 @@ def checkpoint_view(data: bytes) -> dict[str, Any]:
     )
 
 
+def _page_policy(rec: dict[str, Any], page_shadow: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """脏页策略：一张页能否装进复原映像，先过未提交锁再看撕裂。
+
+    页级影子集合与重放详情同源：任一未提交/已中止事务碰过该页，整页就是影子页，永远不可安装；
+    存活事务的页才按撕裂结论。
+    """
+    page_no = int(rec["page_no"])
+    txn_id = int(rec["txn_id"])
+    base = {
+        "page_no": page_no,
+        "lsn": rec.get("lsn"),
+        "txn_id": txn_id,
+        "lock": LOCK_NOTE,
+    }
+    shadow = page_shadow.get(page_no)
+    if shadow is not None:
+        return dict(
+            base,
+            installed=False,
+            installable=False,
+            state=shadow.get("state"),
+            torn=False,
+            reason=str(shadow.get("refuse_reason") or "未提交影子页，拒绝安装"),
+        )
+    info = rec.get("page_info") or {"torn": False, "reason": "整页映像两半一致"}
+    if info.get("torn"):
+        return dict(
+            base,
+            installed=False,
+            installable=False,
+            state=PAGE_TORN,
+            torn=True,
+            gap=info.get("gap") or 0,
+            half_a=info.get("half_a"),
+            half_b=info.get("half_b"),
+            reason=str(info.get("reason") or "撕裂页"),
+        )
+    return dict(
+        base,
+        installed=False,
+        installable=True,
+        state=PAGE_INSTALLABLE,
+        torn=False,
+        gap=info.get("gap") or 0,
+        half_a=info.get("half_a"),
+        half_b=info.get("half_b"),
+        reason="两半日志号一致，可安装",
+    )
+
+
 def torn_view(data: bytes) -> dict[str, Any]:
-    parsed = parse_segment_public(data)
+    parsed = parse_segment(data)
     if parsed.get("status") == "失败" and "header" not in parsed:
         return parsed
     torns = parsed.get("torn_pages") or []
-    pages = []
-    for rec in parsed.get("records") or []:
-        if rec.get("rec_type") == REC_PAGE:
-            pages.append(rec.get("page_info") or {"page_no": rec.get("page_no"), "torn": False})
+    all_recs = parsed.get("_raw_records") or []
+    txns = _scan_transactions(all_recs, 0)
+    page_shadow = _shadow_pages(all_recs, txns, 0)
+    pages = [_page_policy(rec, page_shadow) for rec in parsed.get("records") or [] if rec.get("rec_type") == REC_PAGE]
     if not pages and parsed.get("status") == "失败":
         return parsed
+    uncommitted = [p for p in pages if p.get("state") == PAGE_UNCOMMITTED]
+    installable = [p for p in pages if p.get("installable")]
+    if uncommitted:
+        policy_status = "未提交"
+        reason = "有 " + str(len(uncommitted)) + " 张未提交影子页，脏页策略拒绝安装"
+    elif torns:
+        policy_status = "撕裂"
+        reason = "发现撕裂页，脏页策略拒绝安装"
+    else:
+        policy_status = "完好"
+        reason = "整页映像两半一致，可安装"
     return {
-        "status": "撕裂" if torns else "完好",
-        "reason": parsed.get("reason") or ("发现撕裂页" if torns else "整页映像两半一致"),
+        "status": policy_status,
+        "reason": reason,
         "torn_pages": torns,
         "page_images": pages,
+        "installable_pages": installable,
+        "installable_count": len(installable),
+        "uncommitted_pages": uncommitted,
+        "uncommitted_count": len(uncommitted),
+        "installable": bool(pages) and not uncommitted and not torns,
+        "lock": LOCK_NOTE,
         "parse_status": parsed.get("status"),
     }
 
@@ -458,6 +548,197 @@ def _install_page(pages: dict[int, dict[str, Any]], rec: dict[str, Any], op_name
     return {"ok": True, "page_no": page_no, "lsn": rec["lsn"], "op": op_name}
 
 
+def _scan_transactions(all_recs: list[dict[str, Any]], redo: int) -> dict[int, dict[str, Any]]:
+    """前向扫描重做窗口内的事务，得到每个事务的最终态与提交日志号。
+
+    已中止的事务整笔丢弃后续写入；提交把事务定格为已提交。
+    崩溃时仍停在“打开”态的事务就是未提交事务，整笔不安装。
+    """
+    txns: dict[int, dict[str, Any]] = {}
+    for rec in all_recs:
+        if not rec.get("crc_ok") or rec.get("unknown"):
+            continue
+        if int(rec["lsn"]) < redo:
+            continue
+        kind = rec["rec_type"]
+        if kind not in TXN_OPS:
+            continue
+        txn = int(rec["txn_id"])
+        slot = txns.setdefault(txn, {"state": TXN_UNSEEN, "ops": [], "commit_lsn": None})
+        if kind == REC_ABORT:
+            slot["state"] = TXN_ABORTED
+            slot["ops"].append(rec)
+            continue
+        if slot["state"] == TXN_ABORTED:
+            continue
+        if kind == REC_BEGIN:
+            slot["state"] = TXN_OPEN
+            slot["ops"].append(rec)
+        elif kind in DATA_OPS:
+            if slot["state"] == TXN_UNSEEN:
+                slot["state"] = TXN_OPEN
+            slot["ops"].append(rec)
+        elif kind == REC_COMMIT:
+            slot["state"] = TXN_COMMITTED
+            slot["commit_lsn"] = int(rec["lsn"])
+            slot["ops"].append(rec)
+    return txns
+
+
+def _shadow_reason(txn_id: int, state: str, page_no: int) -> str:
+    if state == TXN_OPEN:
+        return "事务 " + str(txn_id) + " 崩溃时仍打开，页 " + str(page_no) + " 是未提交影子页，拒绝安装"
+    return "事务 " + str(txn_id) + " 已中止，页 " + str(page_no) + " 是影子页，拒绝安装"
+
+
+def _shadow_pages(all_recs: list[dict[str, Any]], txns: dict[int, dict[str, Any]], redo: int) -> dict[int, dict[str, Any]]:
+    """重做窗口内被未提交/已中止事务碰过的页：影子页，永不安装。
+
+    影子页不携带负载，只留日志号与拒因，避免未提交页灌入时撑大内存。
+    """
+    shadow: dict[int, dict[str, Any]] = {}
+    for rec in all_recs:
+        if not rec.get("crc_ok") or rec.get("unknown"):
+            continue
+        if int(rec["lsn"]) < redo:
+            continue
+        if rec["rec_type"] not in DATA_OPS:
+            continue
+        txn = int(rec["txn_id"])
+        state = (txns.get(txn) or {}).get("state")
+        if state not in (TXN_OPEN, TXN_ABORTED):
+            continue
+        page_no = int(rec["page_no"])
+        row = shadow.get(page_no)
+        if row is None:
+            badge = PAGE_UNCOMMITTED if state == TXN_OPEN else PAGE_ABORTED
+            row = {
+                "page_no": page_no,
+                "txn_id": txn,
+                "state": badge,
+                "installed": False,
+                "installable": False,
+                "lsn": int(rec["lsn"]),
+                "op": REC_NAMES.get(rec["rec_type"], "写入"),
+                "refuse_reason": _shadow_reason(txn, state, page_no),
+                "lock": LOCK_NOTE,
+            }
+            shadow[page_no] = row
+        else:
+            row["lsn"] = max(int(row["lsn"]), int(rec["lsn"]))
+    return shadow
+
+
+def _txn_detail(txn_id: int, slot: dict[str, Any]) -> dict[str, Any]:
+    state = str(slot.get("state") or TXN_UNSEEN)
+    data_pages = sorted({int(rec["page_no"]) for rec in slot.get("ops") or [] if rec["rec_type"] in DATA_OPS})
+    begin_lsn = None
+    for rec in slot.get("ops") or []:
+        if rec["rec_type"] == REC_BEGIN:
+            begin_lsn = int(rec["lsn"])
+            break
+    if state == TXN_OPEN:
+        badge = PAGE_UNCOMMITTED
+        verdict = "崩溃时仍打开，整笔不安装；相关页保持未提交影子态"
+        refuse = True
+    elif state == TXN_ABORTED:
+        badge = PAGE_ABORTED
+        verdict = "已中止，整笔不安装；相关页保持影子态"
+        refuse = True
+    elif state == TXN_COMMITTED:
+        badge = PAGE_INSTALLED
+        verdict = "已提交，重做窗口内的写入可安装"
+        refuse = False
+    else:
+        badge = TXN_UNSEEN
+        verdict = "重做窗口内没有可安装写入"
+        refuse = False
+    return {
+        "txn_id": txn_id,
+        "state": state,
+        "page_state": badge,
+        "begin_lsn": begin_lsn,
+        "commit_lsn": slot.get("commit_lsn"),
+        "pages": data_pages,
+        "verdict": verdict,
+        "refuse": refuse,
+        "lock": LOCK_NOTE,
+    }
+
+
+def _install_detail(pages: dict[int, dict[str, Any]], shadow: dict[int, dict[str, Any]],
+                    blocked: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for page_no, info in sorted(pages.items()):
+        if info.get("torn"):
+            continue
+        rows.append({
+            "page_no": page_no,
+            "lsn": info.get("lsn"),
+            "txn_id": info.get("txn_id"),
+            "op": info.get("op"),
+            "state": PAGE_INSTALLED,
+            "installed": True,
+            "installable": True,
+            "refuse_reason": "",
+            "lock": LOCK_NOTE,
+        })
+    for page_no, info in sorted(shadow.items()):
+        rows.append({
+            "page_no": page_no,
+            "lsn": info.get("lsn"),
+            "txn_id": info.get("txn_id"),
+            "op": info.get("op"),
+            "state": info.get("state"),
+            "installed": False,
+            "installable": False,
+            "refuse_reason": info.get("refuse_reason"),
+            "lock": LOCK_NOTE,
+        })
+    for item in blocked:
+        rows.append({
+            "page_no": item.get("page_no"),
+            "lsn": item.get("lsn"),
+            "txn_id": None,
+            "op": None,
+            "state": PAGE_TORN,
+            "installed": False,
+            "installable": False,
+            "refuse_reason": item.get("why"),
+            "lock": LOCK_NOTE,
+        })
+    rows.sort(key=lambda row: (row["page_no"] is None, row["page_no"] or 0, row["lsn"] or 0))
+    return rows
+
+
+def _page_ledger(pages: dict[int, dict[str, Any]], shadow: dict[int, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """页账：每张页一行，与重放主行（页映像）逐页对齐。
+
+    已装页 private_images=1，影子页 private_images=0 且 shadow=True；
+    影子页不得充当正式映像，账实以此对齐。
+    """
+    ledger: dict[str, dict[str, Any]] = {}
+    for page_no, info in pages.items():
+        if info.get("torn"):
+            continue
+        ledger[str(page_no)] = (int(info.get("lsn") or 0), False, int(info.get("txn_id") or 0), PAGE_INSTALLED)
+    for page_no, info in shadow.items():
+        ledger[str(page_no)] = (int(info.get("lsn") or 0), True, int(info.get("txn_id") or 0), info.get("state"))
+    return {
+        key: {
+            "page_no": int(key),
+            "lsn": value[0],
+            "txn_id": value[2],
+            "state": value[3],
+            "installed": not value[1],
+            "installable": not value[1],
+            "private_images": 0 if value[1] else 1,
+            "shadow": value[1],
+        }
+        for key, value in ledger.items()
+    }
+
+
 def replay_segments(blobs: list[bytes]) -> dict[str, Any]:
     try:
         if not blobs:
@@ -506,12 +787,12 @@ def replay_segments(blobs: list[bytes]) -> dict[str, Any]:
                 "redo_lsn": chosen.get("redo_lsn"),
             }
         redo = int(chosen["redo_lsn"])
-        txns: dict[int, dict[str, Any]] = {}
         all_recs: list[dict[str, Any]] = []
         for parsed in parsed_list:
             all_recs.extend(parsed.get("_raw_records") or [])
         all_recs.sort(key=lambda rec: int(rec["lsn"]))
         skipped: list[dict[str, Any]] = []
+        txns = _scan_transactions(all_recs, redo)
         for rec in all_recs:
             if not rec.get("crc_ok") or rec.get("unknown"):
                 skipped.append({"lsn": rec["lsn"], "why": "校验坏或种类未知"})
@@ -526,59 +807,54 @@ def replay_segments(blobs: list[bytes]) -> dict[str, Any]:
             if kind not in TXN_OPS:
                 skipped.append({"lsn": rec["lsn"], "why": "不参与重放"})
                 continue
-            txn = int(rec["txn_id"])
-            slot = txns.setdefault(txn, {"state": "未见", "ops": [], "commit_lsn": None})
-            if kind == REC_ABORT:
-                slot["state"] = "已中止"
-                slot["ops"].append(rec)
-                continue
-            if slot["state"] == "已中止":
-                skipped.append({"lsn": rec["lsn"], "why": "事务 " + str(txn) + " 已中止"})
-                continue
-            if kind == REC_BEGIN:
-                slot["state"] = "打开"
-                slot["ops"].append(rec)
-            elif kind in DATA_OPS:
-                if slot["state"] == "未见":
-                    slot["state"] = "打开"
-                slot["ops"].append(rec)
-            elif kind == REC_COMMIT:
-                slot["state"] = "已提交"
-                slot["commit_lsn"] = rec["lsn"]
-                slot["ops"].append(rec)
-        committed = [(tid, slot) for tid, slot in txns.items() if slot["state"] == "已提交"]
-        committed.sort(key=lambda item: item[1]["commit_lsn"] or 0)
-        pages: dict[int, dict[str, Any]] = {}
-        applied: list[dict[str, Any]] = []
-        blocked: list[dict[str, Any]] = []
-        torn_pages: list[dict[str, Any]] = []
-        for tid, slot in committed:
-            for rec in slot["ops"]:
-                if rec["rec_type"] not in DATA_OPS:
-                    continue
-                planted = _install_page(pages, rec, REC_NAMES.get(rec["rec_type"], "写入"), tid)
-                if planted.get("ok"):
-                    applied.append({
-                        "lsn": planted["lsn"],
-                        "page_no": planted["page_no"],
-                        "op": planted.get("op"),
-                        "txn_id": tid,
-                    })
-                else:
-                    blocked.append({"lsn": planted.get("lsn"), "page_no": planted.get("page_no"), "why": planted.get("why")})
-                    if planted.get("torn"):
-                        info = dict(planted["torn"])
-                        info["page_no"] = planted.get("page_no")
-                        info["lsn"] = planted.get("lsn")
-                        info["txn_id"] = tid
-                        torn_pages.append(info)
+        shadow = _shadow_pages(all_recs, txns, redo)
+        # 未提交锁：安装阶段串行；影子页不在可安装集合里，开放事务永远进不了映像。
+        with _INSTALL_LOCK:
+            committed = [(tid, slot) for tid, slot in txns.items() if slot["state"] == TXN_COMMITTED]
+            committed.sort(key=lambda item: item[1]["commit_lsn"] or 0)
+            pages: dict[int, dict[str, Any]] = {}
+            applied: list[dict[str, Any]] = []
+            blocked: list[dict[str, Any]] = []
+            torn_pages: list[dict[str, Any]] = []
+            for tid, slot in committed:
+                for rec in slot["ops"]:
+                    if rec["rec_type"] not in DATA_OPS:
+                        continue
+                    page_no = int(rec["page_no"])
+                    if page_no in shadow:
+                        blocked.append({
+                            "lsn": rec["lsn"],
+                            "page_no": page_no,
+                            "why": shadow[page_no]["refuse_reason"],
+                        })
+                        continue
+                    planted = _install_page(pages, rec, REC_NAMES.get(rec["rec_type"], "写入"), tid)
+                    if planted.get("ok"):
+                        applied.append({
+                            "lsn": planted["lsn"],
+                            "page_no": planted["page_no"],
+                            "op": planted.get("op"),
+                            "txn_id": tid,
+                        })
+                    else:
+                        blocked.append({"lsn": planted.get("lsn"), "page_no": planted.get("page_no"), "why": planted.get("why")})
+                        if planted.get("torn"):
+                            info = dict(planted["torn"])
+                            info["page_no"] = planted.get("page_no")
+                            info["lsn"] = planted.get("lsn")
+                            info["txn_id"] = tid
+                            torn_pages.append(info)
         for tid, slot in txns.items():
-            if slot["state"] == "已中止":
+            if slot["state"] == TXN_ABORTED:
                 for rec in slot["ops"]:
                     skipped.append({"lsn": rec["lsn"], "why": "事务 " + str(tid) + " 已中止"})
-            elif slot["state"] == "打开":
+            elif slot["state"] == TXN_OPEN:
                 for rec in slot["ops"]:
                     skipped.append({"lsn": rec["lsn"], "why": "事务 " + str(tid) + " 崩溃时仍打开，不安装"})
+        txn_detail = [_txn_detail(tid, slot) for tid, slot in txns.items()]
+        uncommitted = [row for row in txn_detail if row["state"] == TXN_OPEN]
+        body_detail = _install_detail(pages, shadow, blocked)
+        ledger = _page_ledger(pages, shadow)
         window = [rec for rec in all_recs if rec.get("crc_ok") and int(rec["lsn"]) >= redo]
         gap_notes: list[str] = []
         for left, right in zip(window, window[1:]):
@@ -601,6 +877,10 @@ def replay_segments(blobs: list[bytes]) -> dict[str, Any]:
             if status == "成功":
                 status = "校验坏"
             reason_parts.append("存在校验失败的记录")
+        if uncommitted:
+            if status == "成功":
+                status = "未提交"
+            reason_parts.append("有 " + str(len(uncommitted)) + " 笔事务崩溃时仍打开，相关页拒绝安装")
         final_lsn = max((int(item["lsn"]) for item in applied), default=redo)
         page_view = {str(k): v for k, v in pages.items()}
         result = {
@@ -616,6 +896,20 @@ def replay_segments(blobs: list[bytes]) -> dict[str, Any]:
             "skipped_count": len(skipped),
             "final_lsn": final_lsn,
             "redo_lsn": redo,
+            "detail": body_detail[:REPORT_PAGE_LIMIT],
+            "detail_count": len(body_detail),
+            "transactions": txn_detail[:REPORT_PAGE_LIMIT],
+            "uncommitted": uncommitted[:REPORT_PAGE_LIMIT],
+            "uncommitted_count": len(uncommitted),
+            "shadow_pages": {k: v for k, v in list(shadow.items())[:REPORT_PAGE_LIMIT]},
+            "shadow_count": len(shadow),
+            "primary_rows": [dict(row, replica="主") for row in body_detail[:REPORT_PAGE_LIMIT]],
+            "standby_rows": [dict(row, replica="从") for row in body_detail[:REPORT_PAGE_LIMIT]],
+            "primary_count": len(pages),
+            "standby_count": len(pages),
+            "image_count": len(pages),
+            "page_ledger": ledger,
+            "lock": LOCK_NOTE,
         }
         result["narrative"] = narrate(result)
         return result
@@ -636,7 +930,13 @@ def narrate(rep: dict[str, Any]) -> list[str]:
         lines.append("安装日志号 " + str(item.get("lsn")) + " 页 " + str(item.get("page_no")) + " " + str(item.get("op")))
     for item in rep.get("blocked") or []:
         lines.append("挡住日志号 " + str(item.get("lsn")) + " 页 " + str(item.get("page_no")) + "：" + str(item.get("why")))
-    if not rep.get("applied") and not rep.get("blocked"):
+    for row in rep.get("detail") or []:
+        if row.get("state") in (PAGE_UNCOMMITTED, PAGE_ABORTED):
+            lines.append(
+                "未提交锁：页 " + str(row.get("page_no")) + " 保持" + str(row.get("state")) + "影子态，"
+                + str(row.get("refuse_reason"))
+            )
+    if not rep.get("applied") and not rep.get("blocked") and not rep.get("shadow_count"):
         lines.append("没有页被安装")
     lines.append("复原映像停在日志号 " + str(rep.get("final_lsn")))
     return lines
@@ -650,6 +950,8 @@ def verify_restore(replay: dict[str, Any], expect_lsn: int | None) -> dict[str, 
         torn = replay.get("torn_pages") or []
         blocked = replay.get("blocked") or []
         status_in = str(replay.get("status") or "")
+        uncommitted = replay.get("uncommitted") or []
+        shadow = replay.get("shadow_pages") or {}
         problems: list[str] = []
         if status_in in {"失败", "截断", "校验坏", "缺口", "撕裂"}:
             problems.append("重放状态为" + status_in + "：" + str(replay.get("reason") or ""))
@@ -657,6 +959,11 @@ def verify_restore(replay: dict[str, Any], expect_lsn: int | None) -> dict[str, 
             problems.append("仍有 " + str(len(torn)) + " 页撕裂，不能升正")
         if blocked and status_in not in {"撕裂"}:
             problems.append("有 " + str(len(blocked)) + " 条安装被挡住")
+        if uncommitted:
+            problems.append("有 " + str(len(uncommitted)) + " 笔未提交事务仍开着，相关页不能当正式映像")
+        for key, info in shadow.items():
+            if info.get("installed"):
+                problems.append("页 " + str(key) + " 是未提交影子页，却被装进复原映像")
         if expect_lsn is not None and int(got or 0) != int(expect_lsn):
             problems.append("复原日志号 " + str(got) + " 与期望 " + str(expect_lsn) + " 不符")
         if problems:
@@ -666,13 +973,21 @@ def verify_restore(replay: dict[str, Any], expect_lsn: int | None) -> dict[str, 
                 "got_lsn": got,
                 "expect_lsn": expect_lsn,
                 "promote_ok": False,
+                "installable": False,
+                "uncommitted_count": len(uncommitted),
+                "shadow_count": len(shadow),
+                "lock": LOCK_NOTE,
             }
         return {
             "status": "通过",
-            "reason": "重放结果与期望日志号一致，撕裂页已清零",
+            "reason": "重放结果与期望日志号一致，撕裂页已清零，未提交页未入映像",
             "got_lsn": got,
             "expect_lsn": expect_lsn,
             "promote_ok": True,
+            "installable": True,
+            "uncommitted_count": 0,
+            "shadow_count": len(shadow),
+            "lock": LOCK_NOTE,
         }
     except Exception as exc:
         return _fail("校验异常：" + str(exc))
@@ -681,6 +996,41 @@ def verify_restore(replay: dict[str, Any], expect_lsn: int | None) -> dict[str, 
 def replay_and_verify(blobs: list[bytes], expect_lsn: int | None = None) -> dict[str, Any]:
     replay = replay_segments(blobs)
     return {"replay": replay, "verify": verify_restore(replay, expect_lsn)}
+
+
+def replay_contended(blobs: list[bytes], sides: tuple[str, ...] = ("主", "从")) -> dict[str, Any]:
+    """主从两侧同时把同一开放事务送去安装。
+
+    两侧共用 _INSTALL_LOCK 串行安装；开放事务的页是影子页，两侧都拒绝安装，
+    映像计数不应因为两侧各装一遍而增加。返回两侧各自的重放结果与合并后的页账。
+    """
+    results: dict[str, dict[str, Any]] = {}
+    for side in sides:
+        # 两侧都走同一把锁，模拟争用；同一输入下映像只该数到一次。
+        with _INSTALL_LOCK:
+            results[side] = replay_segments(blobs)
+    rebound = [r for r in results.values() if r.get("status") != "失败"]
+    if not rebound:
+        first = next(iter(results.values()))
+        return {"status": "失败", "reason": first.get("reason"), "sides": results, "image_count": 0, "lock": LOCK_NOTE}
+    main = rebound[0]
+    counts = [int(r.get("image_count") or 0) for r in rebound]
+    ledger = dict(main.get("page_ledger") or {})
+    shared = all(bool(ledger.get(k, {}).get("shadow")) == bool(v.get("shadow"))
+                 for r in rebound for k, v in (r.get("page_ledger") or {}).items())
+    return {
+        "status": main.get("status"),
+        "reason": main.get("reason"),
+        "sides": results,
+        "image_count": max(counts) if counts else 0,
+        "image_count_by_side": {side: int(r.get("image_count") or 0) for side, r in results.items()},
+        "page_ledger": ledger,
+        "shadow_count": int(main.get("shadow_count") or 0),
+        "uncommitted_count": int(main.get("uncommitted_count") or 0),
+        "installed_shadow": [k for k, v in ledger.items() if v.get("shadow") and v.get("installed")],
+        "ledger_consistent": shared,
+        "lock": LOCK_NOTE,
+    }
 
 
 def scenario_consistent(page_size: int = 64) -> bytes:
@@ -710,6 +1060,21 @@ def scenario_torn(page_size: int = 64) -> bytes:
         (REC_COMMIT, 13, 9, 0, b""),
     ]
     return build_segment(2, 10, page_size, records)
+
+
+def scenario_uncommitted(page_size: int = 64) -> bytes:
+    """崩溃前只写了开始和插入、没有提交的事务，另带一笔已提交作对照。"""
+    image = pack_page_image(page_size, 203, 203)
+    records = [
+        (REC_CHECKPOINT, 200, 0, 0, pack_checkpoint_payload(201, 0)),
+        (REC_BEGIN, 201, 42, 0, b""),
+        (REC_INSERT, 202, 42, 5, b"dirty-row"),
+        (REC_PAGE, 203, 42, 5, image),
+        (REC_BEGIN, 204, 43, 0, b""),
+        (REC_INSERT, 205, 43, 6, b"clean-row"),
+        (REC_COMMIT, 206, 43, 0, b""),
+    ]
+    return build_segment(7, 200, page_size, records)
 
 
 def scenario_truncated(page_size: int = 64) -> bytes:
@@ -762,6 +1127,7 @@ def write_fixture_set(directory) -> dict[str, int]:
     mapping = {
         "consistent.bin": scenario_consistent,
         "torn.bin": scenario_torn,
+        "uncommitted.bin": scenario_uncommitted,
         "truncated.bin": scenario_truncated,
         "bad_crc.bin": scenario_bad_crc,
         "gap.bin": scenario_gap,

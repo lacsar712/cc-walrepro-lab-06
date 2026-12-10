@@ -48,6 +48,10 @@ def seed_data() -> None:
             ["SEG-CRC", "ORD-02", 1.0, float(sizes["bad_crc.bin"]), str(FIXTURES / "bad_crc.bin"), "校验坏", "seed-crc", "seeder", ts, ts],
         )
         conn.execute(
+            "INSERT INTO wal_segment(seg_no, inst_code, start_lsn, byte_len, fixture_path, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ["SEG-OPEN", "ORD-01", 200.0, float(sizes["uncommitted.bin"]), str(FIXTURES / "uncommitted.bin"), "未提交", "seed-open-txn", "seeder", ts, ts],
+        )
+        conn.execute(
             "INSERT INTO wal_checkpoint(ckpt_no, seg_no, redo_lsn, fuzzy_flag, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             ["CKPT-01", "SEG-01", 101.0, "模糊", "已钉", "seed-redo-101", "seeder", ts, ts],
         )
@@ -64,12 +68,20 @@ def seed_data() -> None:
             ["TORN-01", "SEG-01", 1.0, 0.0, "完好", "seed-even-halves", "seeder", ts, ts],
         )
         conn.execute(
+            "INSERT INTO torn_page(torn_no, seg_no, page_no, half_gap, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            ["TORN-OPEN", "SEG-OPEN", 5.0, 0.0, "未提交", "seed-open-page", "seeder", ts, ts],
+        )
+        conn.execute(
             "INSERT INTO crash_replay(replay_no, ckpt_no, applied, skipped, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             ["RPL-01", "CKPT-01", 3.0, 8.0, "已重放", "seed-applied-3", "seeder", ts, ts],
         )
         conn.execute(
             "INSERT INTO crash_replay(replay_no, ckpt_no, applied, skipped, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             ["RPL-02", "CKPT-FAR", 0.0, 0.0, "阻塞", "seed-blocked", "seeder", ts, ts],
+        )
+        conn.execute(
+            "INSERT INTO crash_replay(replay_no, ckpt_no, applied, skipped, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            ["RPL-OPEN", "CKPT-01", 1.0, 4.0, "未提交", "seed-open-txn-applied-1", "seeder", ts, ts],
         )
         conn.execute(
             "INSERT INTO replay_verify(verify_no, replay_no, expect_lsn, got_lsn, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",

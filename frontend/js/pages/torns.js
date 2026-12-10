@@ -36,9 +36,23 @@
     if (bp) bp.onclick = async () => {
       try {
         const body = { hex: document.getElementById("probe-hex").value.trim() };
-        
+
         const out = await WR.post("/api/wal/torn", body);
         document.getElementById("probe-out").textContent = JSON.stringify(out, null, 2);
+        const detail = document.getElementById("policy-detail");
+        if (detail) {
+          const pages = (out.page_images || []).map((p) =>
+            '<tr><td>' + (p.page_no == null ? "" : p.page_no) + "</td><td>" + WR.pageBadge(p.state) +
+            "</td><td>" + (p.installable ? "可升灯" : "拒装") + "</td><td>" + (p.reason || "") + "</td></tr>"
+          ).join("");
+          const lamp = out.uncommitted_count
+            ? '<span class="chip warn">未提交灯</span> 有 ' + out.uncommitted_count + " 张未提交影子页，脏页策略拒装"
+            : '<span class="chip ok">未提交灯</span> 没有开放事务';
+          detail.innerHTML = "<p>" + lamp + " · 策略状态 " + WR.chipForStatus(out.status) +
+            " · 可安装 " + (out.installable_count || 0) + " 张</p>" +
+            "<table><thead><tr><th>页号</th><th>页态</th><th>升灯</th><th>说明</th></tr></thead><tbody>" +
+            pages + "</tbody></table>";
+        }
       } catch (ex) { WR.flash(ex, true); }
     };
 
